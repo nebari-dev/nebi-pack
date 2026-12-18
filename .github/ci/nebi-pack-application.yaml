@@ -12,8 +12,8 @@ spec:
     path: .
     helm:
       releaseName: nebi-pack
-      # Only the hostname — the chart derives the full Keycloak OIDC config from
-      # it. This is exactly what a real minimal deployment provides.
+      # Only the hostname: the chart derives the Keycloak OIDC settings from it
+      # and registers nebi's client. This is what a minimal deployment provides.
       values: |
         nebariapp:
           hostname: nebi.nebari.local

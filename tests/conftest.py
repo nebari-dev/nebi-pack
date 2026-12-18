@@ -2,11 +2,10 @@
 
 These tests are pure render tests: no cluster, no network, but require the dependencies
 to be built ahead of time. They call the real `helm` binary so the assertions cover the
-templates as Helm actually evaluates them (including `include`, `toPrettyJson` and `sha256sum`),
+templates as Helm actually evaluates them (including `include`, `fail` and `.Files.Get`),
 which is the part a YAML-only lint pass cannot check.
 """
 
-import json
 import shutil
 import subprocess
 from pathlib import Path
@@ -16,6 +15,7 @@ import yaml
 
 CHART_DIR = Path(__file__).resolve().parent.parent
 RELEASE = "test"
+NAMESPACE = "nebi"
 
 # nebariapp.hostname is required whenever the NebariApp is enabled (the default),
 # so every render supplies it unless a test overrides it.
@@ -89,11 +89,12 @@ class Manifests:
                 return volume
         return None
 
-    @property
-    def branding_config(self):
-        """The branding ConfigMap's config.json, parsed."""
-        cm = self.get("ConfigMap", name_suffix="-branding")
-        return json.loads(cm["data"]["config.json"])
+    def env_var(self, name):
+        """The whole env entry on the nebi container, or None if unset."""
+        for var in self.container.get("env", []):
+            if var["name"] == name:
+                return var
+        return None
 
 
 @pytest.fixture(scope="session")
@@ -112,13 +113,31 @@ def render(helm):
     def _render(values=None, defaults=True):
         merged = dict(DEFAULT_VALUES) if defaults else {}
         merged.update(values or {})
-        args = [helm, "template", RELEASE, str(CHART_DIR)]
-        for key, value in merged.items():
-            args += ["--set", f"{key}={_escape(value)}"]
-        result = subprocess.run(args, capture_output=True, text=True)
+        result = _helm_template(helm, merged)
         assert result.returncode == 0, (
             f"helm template failed ({result.returncode}):\n{result.stderr}"
         )
         return Manifests(result.stdout)
 
     return _render
+
+
+@pytest.fixture(scope="session")
+def render_error(helm):
+    """Render the chart expecting `helm template` to fail; returns its stderr."""
+
+    def _render_error(values=None, defaults=True):
+        merged = dict(DEFAULT_VALUES) if defaults else {}
+        merged.update(values or {})
+        result = _helm_template(helm, merged)
+        assert result.returncode != 0, "helm template succeeded, expected it to fail"
+        return result.stderr
+
+    return _render_error
+
+
+def _helm_template(helm, values):
+    args = [helm, "template", RELEASE, str(CHART_DIR), "--namespace", NAMESPACE]
+    for key, value in values.items():
+        args += ["--set", f"{key}={_escape(value)}"]
+    return subprocess.run(args, capture_output=True, text=True)

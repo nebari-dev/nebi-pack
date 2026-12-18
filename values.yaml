@@ -1,11 +1,16 @@
 # Default values for nebari-nebi-pack
 # This is a YAML-formatted file.
+#
+# This chart deploys the reworked Nebi team server (`nebi-server`, the
+# `ux-rework-dev` branch of https://github.com/nebari-dev/nebi). It is an OIDC
+# resource server with its own web UI: it keeps projects and their versions in
+# a database, runs no environment builds and writes nothing to disk.
 
 # =============================================================================
 # Nebari Integration
 # =============================================================================
 # NebariApp CR (https://github.com/nebari-dev/nebari-operator).
-# Rendered through the official nebari-app.nebariApp template 
+# Rendered through the official nebari-app.nebariApp template
 # (https://github.com/nebari-dev/nebari-operator/tree/main/charts/nebari-app) with templating enabled.
 nebariapp:
   enabled: true
@@ -16,39 +21,22 @@ nebariapp:
   routing:
     routes:
       - pathPrefix: /
-    # /api and /docs bypass the gateway OIDC filter so bearer-token API calls
-    # (e.g. the jhub-apps environment selector) reach nebi directly; nebi
-    # validates the token itself.
-    publicRoutes:
-      - pathPrefix: /api/
-        pathType: PathPrefix
-      - pathPrefix: /docs/
-        pathType: PathPrefix
+  # The operator provisions no client and the gateway enforces nothing for
+  # Nebi. The server verifies the access token of every API request itself,
+  # and its UI signs the user in from the browser (authorization code with
+  # PKCE), so a gateway login in front of it would only add a second one and
+  # would block the CLI and the desktop app, which send bearer tokens.
+  # The client Nebi signs in with is registered by keycloak.clientBootstrap
+  # below: the operator's clients (one confidential, plus separate "-spa" and
+  # "-device" ones) cannot be the single public client Nebi needs.
   auth:
-    enabled: true
-    provider: keycloak
-    provisionClient: true
-    # redirectURI must match the Envoy Gateway SecurityPolicy callback path.
-    # Nebi itself does NOT run an SSO proxy – auth is handled at the gateway
-    # (enforceAtGateway: true, the operator default), so oauth2-proxy's
-    # /oauth2/callback endpoint is what the IdP redirects back to.
-    redirectURI: /oauth2/callback
-    scopes:
-      - openid
-      - profile
-      - email
-      - groups
-    tokenExchange:
-      # Allow other NebariApp clients (e.g. JupyterHub) to exchange a user
-      # token for a Nebi-audience token in Keycloak. Required by the jhub-apps
-      # environment selector and Nebi auto-auth.
-      enabled: true
+    enabled: false
   # landingPage controls whether and how this service appears on the Nebari landing page
   # portal (served by nebari-landing / nebari-webapi).
   landingPage:
     enabled: true
     displayName: "Nebi"
-    description: "Manage and share Conda/Pip environments for your Nebari cluster"
+    description: "Share and version Pixi environments with your team"
     icon: "https://raw.githubusercontent.com/nebari-dev/nebi/main/docs/static/img/nebi-icon.png"
     category: "Platform"
     priority: 10
@@ -64,167 +52,129 @@ nebariapp:
 # =============================================================================
 image:
   repository: quay.io/nebari/nebi
-  tag: sha-07d490b
+  # A build of the ux-rework-dev branch of nebari-dev/nebi (commit 59c0d30b,
+  # published from its last pull request). Nothing is released from that
+  # branch yet, so the tag is a commit build.
+  tag: sha-3d72512
   pullPolicy: IfNotPresent
 
 replicaCount: 1
 
-# Deployment strategy – Recreate avoids Multi-Attach errors on RWO volumes
+# Deployment strategy. The server holds no volume, so pods can be replaced one
+# at a time.
 strategy:
-  type: Recreate
+  type: RollingUpdate
 
-# Auth configuration (env vars on the Deployment)
+# Authentication (env vars on the Deployment)
 auth:
-  # Keycloak/OIDC groups that grant Nebi admin role
-  proxyAdminGroups: "admin,nebi-admin"
-  # OIDC integration. Enabled by default so a stock Nebari install authenticates
-  # against Keycloak with no extra values: issuerURL, clientID and
-  # clientSecretName are all derived to match the client the nebari-operator
-  # provisions for this NebariApp. Override any field to opt out of the
-  # convention. nebi still runs NEBI_AUTH_TYPE=basic and validates the
-  # gateway-forwarded OIDC token via the verifier wired in here.
+  # "oidc": Nebi accepts access tokens issued by an OpenID Connect provider.
+  # "dummy": for development and tests only. Any JWT with a "user" claim is
+  # believed and nothing in it is verified, so anyone who can reach the server
+  # can act as any user. Never use it for a deployment.
+  type: oidc
+  # Identity-provider groups whose members are Nebi admins (comma-separated).
+  # An admin can read, push to and delete every project on the server.
+  adminGroups: "admin,nebi-admin"
   oidc:
-    enabled: true
-    # Derived from keycloak.hostname (which defaults to keycloak.<base domain of
-    # nebariapp.hostname>) as https://<keycloak.hostname>/realms/nebari.
+    # Must equal the "iss" claim of access tokens. When empty it is derived
+    # from keycloak.hostname (which defaults to keycloak.<base domain of
+    # nebariapp.hostname>) as https://<keycloak.hostname>/realms/<realm>.
     issuerURL: ""
     # Optional: separate discovery URL for split-horizon deployments where the
     # public issuerURL is not reachable from in-cluster pods. Nebi fetches
     # .well-known/openid-configuration from this URL while still validating the
-    # token "iss" against issuerURL. When empty, auto-derived from
-    # keycloak.releaseName/namespace/realm to reach the in-cluster Keycloak
-    # service (the codecentric/keycloakx convention used by nebari):
-    #   http://<releaseName>-keycloakx-http.<namespace>.svc.cluster.local:8080/realms/<realm>
+    # token "iss" against issuerURL. When empty, derived from
+    # keycloak.serviceHost and keycloak.realm to reach the in-cluster Keycloak
+    # Service:
+    #   http://<keycloak.serviceHost>/realms/<realm>
     # e.g.: http://keycloak-keycloakx-http.keycloak.svc.cluster.local:8080/realms/nebari
     discoveryURL: ""
-    # Derived to match the operator-provisioned client when empty:
-    #   clientID         = <release namespace>-<fullname>
-    #   clientSecretName = <fullname>-oidc-client
+    # The public client the UI, the CLI and the desktop app sign in with.
+    # Access tokens must list it in "aud". When empty:
+    #   <release namespace>-<fullname>-public
+    # keycloak.clientBootstrap registers a client with this ID.
     clientID: ""
-    clientSecretName: ""
+    # Scopes the clients request (comma-separated). Empty uses Nebi's default,
+    # "openid,profile,email". Add "groups" for a provider that only releases
+    # the groups claim when it is requested.
+    scopes: ""
 
 # Keycloak configuration used to derive OIDC URLs when not explicitly set.
 # hostname derives issuerURL; serviceHost/realm derive discoveryURL.
 keycloak:
-  # Public hostname — derives issuerURL as https://<hostname>/realms/<realm>.
+  # Public hostname. Derives issuerURL as https://<hostname>/realms/<realm>.
   # Defaults to keycloak.<base domain of nebariapp.hostname>.
   hostname: ""
-  # In-cluster Keycloak service host (host:port) used to derive discoveryURL.
+  # In-cluster Keycloak service host (host:port) used to derive discoveryURL
+  # and the address the client bootstrap Job calls.
   # The codecentric/keycloakx chart names its Service <release>-keycloakx-http;
   # defaults to the canonical nebari deploy (release=keycloak, namespace=keycloak).
   serviceHost: "keycloak-keycloakx-http.keycloak.svc.cluster.local:8080"
+  # Path prefix Keycloak is served under (KC_HTTP_RELATIVE_PATH), such as
+  # "/auth". Empty for the default.
+  basePath: ""
   # Realm name; matches the standard Nebari operator setup.
   realm: "nebari"
+  # Registers Nebi's OIDC client in the realm with a Job that runs after each
+  # install and upgrade (files/keycloak_client_bootstrap.py). It creates:
+  #   - the public client auth.oidc.clientID: authorization code with PKCE for
+  #     the UI (redirect URI https://<hostname>/auth/callback) and the device
+  #     authorization grant for the CLI and the desktop app;
+  #   - the client scope audienceScope, whose mapper adds the client ID to
+  #     "aud" of access tokens. It is a default scope of Nebi's client. Give
+  #     the same scope to another client (the data science pack does it for
+  #     JupyterHub) and Nebi accepts that client's tokens too;
+  #   - the "groups" claim, through the realm's "groups" client scope when it
+  #     exists (Nebari creates it), else through a mapper on the client.
+  # Rendered only when nebariapp.enabled and auth.type is "oidc". Turn it off
+  # for a Keycloak this chart may not administer, and create the client by
+  # hand: https://github.com/nebari-dev/nebi/blob/ux-rework-dev/docs/src/content/docs/server-setup.md
+  clientBootstrap:
+    enabled: true
+    # Namespace the Job runs in. It reads the admin password from a Secret
+    # there, so it has to be the namespace that holds it.
+    namespace: "keycloak"
+    # Secret with the password of a Keycloak admin of the master realm, and
+    # the key it is under. The defaults are what Nebari creates.
+    adminSecretName: "keycloak-admin-credentials"
+    adminSecretKey: "admin-password"
+    adminUser: "admin"
+    # Name of the client scope that adds Nebi's client ID to "aud". Empty
+    # derives it as <auth.oidc.clientID>-audience.
+    audienceScope: ""
+    image:
+      repository: python
+      tag: "3.13-alpine"
+      pullPolicy: IfNotPresent
+    # Seconds to wait for Keycloak to answer before the Job fails.
+    waitSeconds: 300
 
 # Server configuration
 server:
   port: 8460
-  mode: production
+  # Prefix of every route, for a server that shares its hostname with other
+  # applications, such as "/nebi". Empty serves at the root.
+  basePath: ""
 
 # Logging
 log:
   format: json
   level: info
 
-# Queue configuration (single pod = in-memory)
-queue:
-  type: memory
-
-# Storage for workspace environments
-persistence:
-  enabled: true
-  size: 20Gi
-  accessMode: ReadWriteOnce
-  storageClassName: ""  # Leave empty to use cluster default
-  mountPath: /app/data/environments
-
-# =============================================================================
-# Branding
-# =============================================================================
-# Runtime branding for the Nebi web UI — title, logo, favicon and theme tokens
-# applied at deploy time, with no image rebuild.
-#
-# How it works: when any field below is non-empty the chart renders a ConfigMap
-# holding a `config.json`, mounts it at /etc/nebi/branding, and points nebi at
-# it with NEBI_BRANDING_CONFIG_PATH. Nebi serves that file at /public/config.json
-# in place of the copy baked into the image, and the SPA fetches it before it
-# mounts (frontend/src/lib/brandingConfig.ts).
-#
-# When every field is empty (the default) nothing is rendered, no volume is
-# mounted, no env var is set, and `helm template` output is byte-identical to
-# prior versions of the chart — existing installs are unaffected.
-#
-# Requires an image containing the runtime-theming support (nebi >= the
-# "Support Basic Runtime Theming" release; the pinned tag above has it).
-branding:
-  # Browser tab title. Empty uses the built-in "Nebi - Environment Management".
-  title: ""
-  # Logo shown in the UI header. Must be same-origin: a root-relative path
-  # (e.g. /assets/acme-logo.svg) or a base64 data: URI of an image type
-  # (png/jpeg/svg+xml/webp/gif/x-icon). External http(s) URLs are rejected by
-  # the frontend. Empty uses the built-in Nebi logo, which already switches
-  # between light and dark variants.
-  logoUrl: ""
-  # Optional dark-mode variant of the logo, same URL rules as logoUrl. Dark mode
-  # resolves to logoUrlDark, falling back to logoUrl, then to the built-in dark
-  # logo; light mode always uses logoUrl. Set only logoUrl to reuse one asset in
-  # both schemes (the behaviour before this field existed).
-  #
-  # Needs nebi v0.16 or later (nebari-dev/nebi PR 516). On an older image the
-  # key is ignored and dark mode keeps using logoUrl.
-  logoUrlDark: ""
-  # Favicon, same URL rules as logoUrl. Empty uses the built-in favicon.
-  faviconUrl: ""
-  # CSS custom-property overrides applied at runtime, per color scheme.
-  # `light` is written to :root, `dark` to .dark.
-  #
-  # Keys are camelCase Nebari design-system token names (primary, primaryHover,
-  # primaryForeground, header, headerForeground, card, muted, border, ring,
-  # radius, ...); the frontend converts each to its CSS custom property. A key
-  # that already starts with `--` is passed through verbatim. The full token
-  # list, what each one paints, and which need a newer image are in the docs:
-  # https://packs.nebari.dev/nebi-pack/branding/
-  #
-  # Values are sanitized in the browser and dropped if they contain CSS
-  # injection characters (; < > { } " ' \) or url(...) / expression(...) /
-  # javascript:. Any CSS color notation without those characters works
-  # (#rrggbb, rgb(...), hsl(...), oklch(...)). Note the quote restriction means
-  # font-family stacks with quoted names cannot be set this way.
-  #
-  # Example:
-  #   theme:
-  #     light:
-  #       primary: "#0f62fe"
-  #       primaryHover: "#0043ce"
-  #       primaryForeground: "#ffffff"
-  #       radius: 0.25rem
-  #     dark:
-  #       primary: "#78a9ff"
-  #       primaryHover: "#a6c8ff"
-  theme:
-    light: {}
-    dark: {}
-
 # =============================================================================
 # TLS Trust
 # =============================================================================
 # Mount a ConfigMap containing additional CA certificates into the nebi pod,
-# and set SSL_CERT_FILE to point at it. Required on clusters with a
-# TLS-intercepting egress proxy whose CA is not in the container's default
-# trust store — otherwise pixi/rattler outbound HTTPS to conda-forge / pypi /
-# github fails with "unknown CA".
-#
-# Rust's rustls-native-certs (used by pixi/rattler) honors SSL_CERT_FILE but
-# does NOT iterate /etc/ssl/certs/, so both the bind mount AND the env var
-# are required — the env var is set automatically when this value is set.
+# and set SSL_CERT_FILE to point at it. Required when the identity provider's
+# certificate is signed by a CA that is not in the container's default trust
+# store: otherwise fetching the provider's discovery document and keys fails.
 #
 # The named ConfigMap must already exist in the release namespace and hold
 # one or more PEM-encoded CA certs under `key`. The bundle replaces the
 # container's default trust store, so it should include the public roots
 # too. On Nebari, trust-manager projects `nebari-trust-bundle` into every
 # namespace with key `ca-certificates.crt`.
-# When configMapName is empty (default), no mount is added and
-# `helm template` output is byte-identical to prior versions of the chart.
+# When configMapName is empty (default), no mount is added.
 orgCABundle:
   configMapName: ""
   key: ca-bundle.crt
@@ -232,6 +182,8 @@ orgCABundle:
 # =============================================================================
 # Embedded PostgreSQL
 # =============================================================================
+# The server needs a new, empty database. It refuses to start on a database
+# that a Nebi server older than the rework used, and changes nothing in it.
 postgres:
   enabled: true
   image:
@@ -242,6 +194,13 @@ postgres:
     size: 10Gi
     storageClassName: ""  # Leave empty to use cluster default
   resources: {}
+
+# An external PostgreSQL, used when postgres.enabled is false. The DSN is read
+# from a Secret, as it holds the password. Example value:
+#   host=db.example.com port=5432 user=nebi password=... dbname=nebi sslmode=require
+externalDatabase:
+  dsnSecretName: ""
+  dsnSecretKey: dsn
 
 # =============================================================================
 # Service

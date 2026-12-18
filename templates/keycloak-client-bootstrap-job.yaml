@@ -1,0 +1,104 @@
+{{/*
+Registers nebi's public OIDC client in Keycloak after each install and
+upgrade. The logic is files/keycloak_client_bootstrap.py (standard library
+only, unit-tested in tests/test_keycloak_client_bootstrap.py); this template
+ships it as a ConfigMap and runs it in a plain python image, in the namespace
+that holds the Keycloak admin Secret.
+
+Helm hooks are used so that Argo CD runs it as a PostSync hook: once per sync,
+after the rest of the chart is applied. The script changes nothing when the
+client is already as it should be.
+*/}}
+{{- if include "nebari-nebi-pack.clientBootstrapEnabled" . }}
+{{- $bootstrap := .Values.keycloak.clientBootstrap }}
+{{- $namespace := $bootstrap.namespace | default .Release.Namespace }}
+{{- $name := printf "%s-%s-client-bootstrap" .Release.Namespace (include "nebari-nebi-pack.fullname" .) | trunc 63 | trimSuffix "-" }}
+{{- $script := .Files.Get "files/keycloak_client_bootstrap.py" }}
+{{- if not $script }}
+{{- fail "files/keycloak_client_bootstrap.py is missing from the chart" }}
+{{- end }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $name }}
+  namespace: {{ $namespace | quote }}
+  labels:
+    {{- include "nebari-nebi-pack.labels" . | nindent 4 }}
+    app.kubernetes.io/component: client-bootstrap
+  annotations:
+    "helm.sh/hook": post-install,post-upgrade
+    "helm.sh/hook-weight": "0"
+    "helm.sh/hook-delete-policy": before-hook-creation
+data:
+  keycloak_client_bootstrap.py: |
+{{ $script | indent 4 }}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ $name }}
+  namespace: {{ $namespace | quote }}
+  labels:
+    {{- include "nebari-nebi-pack.labels" . | nindent 4 }}
+    app.kubernetes.io/component: client-bootstrap
+  annotations:
+    "helm.sh/hook": post-install,post-upgrade
+    "helm.sh/hook-weight": "1"
+    "helm.sh/hook-delete-policy": before-hook-creation
+spec:
+  backoffLimit: 4
+  ttlSecondsAfterFinished: 86400
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/component: client-bootstrap
+    spec:
+      restartPolicy: OnFailure
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        runAsGroup: 65534
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: bootstrap
+          image: "{{ $bootstrap.image.repository }}:{{ $bootstrap.image.tag }}"
+          imagePullPolicy: {{ $bootstrap.image.pullPolicy }}
+          command: ["python", "/bootstrap/keycloak_client_bootstrap.py"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          env:
+            - name: PYTHONUNBUFFERED
+              value: "1"
+            - name: KEYCLOAK_URL
+              value: {{ include "nebari-nebi-pack.keycloakInternalURL" . | quote }}
+            - name: KEYCLOAK_REALM
+              value: {{ .Values.keycloak.realm | default "nebari" | quote }}
+            - name: KEYCLOAK_ADMIN_USER
+              value: {{ $bootstrap.adminUser | default "admin" | quote }}
+            - name: KEYCLOAK_ADMIN_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $bootstrap.adminSecretName | quote }}
+                  key: {{ $bootstrap.adminSecretKey | quote }}
+            - name: KEYCLOAK_WAIT_SECONDS
+              value: {{ $bootstrap.waitSeconds | default 300 | quote }}
+            - name: NEBI_CLIENT_ID
+              value: {{ include "nebari-nebi-pack.oidcClientID" . | quote }}
+            - name: NEBI_AUDIENCE_SCOPE
+              value: {{ include "nebari-nebi-pack.audienceScope" . | quote }}
+            - name: NEBI_PUBLIC_URL
+              value: {{ include "nebari-nebi-pack.publicURL" . | quote }}
+          volumeMounts:
+            - name: script
+              mountPath: /bootstrap
+              readOnly: true
+      volumes:
+        - name: script
+          configMap:
+            name: {{ $name }}
+{{- end }}

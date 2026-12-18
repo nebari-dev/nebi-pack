@@ -19,8 +19,10 @@ k8s_yaml(helm(
     set=[
         # Disable NebariApp CRD for local dev (not running on Nebari)
         'nebariapp.enabled=false',
+        # No identity provider in the dev cluster: nebi believes any JWT with
+        # a "user" claim. Never use this for a deployment.
+        'auth.type=dummy',
         # Use local-path storage class for k3d
-        'persistence.storageClassName=local-path',
         'postgres.storage.storageClassName=local-path',
     ],
 ))
