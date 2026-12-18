@@ -70,30 +70,6 @@ Service account name
 {{- end }}
 
 {{/*
-Whether runtime branding is configured. Renders the string "true" when any
-branding field is set, and the empty string otherwise, so callers can use it
-directly in an `if`. Empty maps are falsey in Go templates, so an untouched
-`theme.light: {}` / `theme.dark: {}` does not count as configured.
-Keeping the predicate in one place guarantees the ConfigMap, the volume, the
-mount, the env var and the checksum annotation all appear or vanish together.
-*/}}
-{{- define "nebari-nebi-pack.brandingEnabled" -}}
-{{- $branding := .Values.branding | default dict -}}
-{{- $theme := $branding.theme | default dict -}}
-{{- if or $branding.title $branding.logoUrl $branding.logoUrlDark $branding.faviconUrl $theme.light $theme.dark -}}
-true
-{{- end -}}
-{{- end }}
-
-{{/*
-Path the branding ConfigMap is mounted at inside the container. The file itself
-is <dir>/config.json, which NEBI_BRANDING_CONFIG_PATH points at.
-*/}}
-{{- define "nebari-nebi-pack.brandingMountPath" -}}
-/etc/nebi/branding
-{{- end }}
-
-{{/*
 PostgreSQL DSN
 */}}
 {{- define "nebari-nebi-pack.postgresDSN" -}}
@@ -121,7 +97,7 @@ the Keycloak hostname and keycloak.realm.
 {{- if .Values.auth.oidc.issuerURL -}}
 {{- .Values.auth.oidc.issuerURL -}}
 {{- else -}}
-{{- printf "https://%s/realms/%s" (include "nebari-nebi-pack.keycloakHostname" .) (.Values.keycloak.realm | default "nebari") -}}
+{{- printf "https://%s%s/realms/%s" (include "nebari-nebi-pack.keycloakHostname" .) (.Values.keycloak.basePath | default "" | trimSuffix "/") (.Values.keycloak.realm | default "nebari") -}}
 {{- end -}}
 {{- end }}
 
@@ -140,32 +116,63 @@ convention that every nebari deployment ships with.
 {{- if $explicit -}}
 {{- $explicit -}}
 {{- else if .Values.keycloak.hostname -}}
-{{- printf "https://%s/realms/%s" .Values.keycloak.hostname $realm -}}
+{{- printf "https://%s%s/realms/%s" .Values.keycloak.hostname (.Values.keycloak.basePath | default "" | trimSuffix "/") $realm -}}
 {{- else -}}
-{{- printf "http://%s/realms/%s" (.Values.keycloak.serviceHost | default "keycloak-keycloakx-http.keycloak.svc.cluster.local:8080") $realm -}}
+{{- printf "%s/realms/%s" (include "nebari-nebi-pack.keycloakInternalURL" .) $realm -}}
 {{- end -}}
 {{- end }}
 
 {{/*
-OIDC client ID. Uses auth.oidc.clientID when set, otherwise derives the
-operator-provisioned client ID: <release namespace>-<fullname>.
+OIDC client ID: the public client the UI, the CLI and the desktop app sign in
+with, and the audience nebi requires in access tokens. Uses auth.oidc.clientID
+when set, otherwise <release namespace>-<fullname>-public. The suffix keeps it
+apart from the clients the nebari-operator names <namespace>-<name>,
+<namespace>-<name>-spa and <namespace>-<name>-device.
 */}}
 {{- define "nebari-nebi-pack.oidcClientID" -}}
 {{- if .Values.auth.oidc.clientID -}}
 {{- .Values.auth.oidc.clientID -}}
 {{- else -}}
-{{- printf "%s-%s" .Release.Namespace (include "nebari-nebi-pack.fullname" .) -}}
+{{- printf "%s-%s-public" .Release.Namespace (include "nebari-nebi-pack.fullname" .) -}}
 {{- end -}}
 {{- end }}
 
 {{/*
-OIDC client secret name. Uses auth.oidc.clientSecretName when set, otherwise
-derives the operator-provisioned secret: <fullname>-oidc-client.
+Name of the Keycloak client scope that adds the OIDC client ID to the audience
+of access tokens.
 */}}
-{{- define "nebari-nebi-pack.oidcClientSecretName" -}}
-{{- if .Values.auth.oidc.clientSecretName -}}
-{{- .Values.auth.oidc.clientSecretName -}}
-{{- else -}}
-{{- printf "%s-oidc-client" (include "nebari-nebi-pack.fullname" .) -}}
+{{- define "nebari-nebi-pack.audienceScope" -}}
+{{- .Values.keycloak.clientBootstrap.audienceScope | default (printf "%s-audience" (include "nebari-nebi-pack.oidcClientID" .)) -}}
+{{- end }}
+
+{{/*
+Public URL of nebi: https://<nebariapp.hostname><server.basePath>.
+*/}}
+{{- define "nebari-nebi-pack.publicURL" -}}
+{{- printf "https://%s%s" .Values.nebariapp.hostname (.Values.server.basePath | default "" | trimSuffix "/") -}}
+{{- end }}
+
+{{/*
+In-cluster base URL of Keycloak, for the client bootstrap Job.
+*/}}
+{{- define "nebari-nebi-pack.keycloakInternalURL" -}}
+{{- printf "http://%s%s" (.Values.keycloak.serviceHost | default "keycloak-keycloakx-http.keycloak.svc.cluster.local:8080") (.Values.keycloak.basePath | default "" | trimSuffix "/") -}}
+{{- end }}
+
+{{/*
+Whether the Keycloak client bootstrap Job is rendered: only on Nebari
+(nebariapp.enabled), with OIDC, and when it is not turned off. Renders "true"
+or nothing.
+*/}}
+{{- define "nebari-nebi-pack.clientBootstrapEnabled" -}}
+{{- if and .Values.nebariapp.enabled .Values.keycloak.clientBootstrap.enabled (eq (.Values.auth.type | default "oidc") "oidc") -}}
+true
 {{- end -}}
+{{- end }}
+
+{{/*
+Path of the health endpoint, under server.basePath.
+*/}}
+{{- define "nebari-nebi-pack.healthPath" -}}
+{{- printf "%s/api/v1/health" (.Values.server.basePath | default "" | trimSuffix "/") -}}
 {{- end }}

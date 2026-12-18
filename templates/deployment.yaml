@@ -1,3 +1,13 @@
+{{- $authType := .Values.auth.type | default "oidc" -}}
+{{- if not (has $authType (list "oidc" "dummy")) -}}
+{{- fail (printf "auth.type must be \"oidc\" or \"dummy\", got %q" $authType) -}}
+{{- end -}}
+{{- if and (not .Values.postgres.enabled) (not .Values.externalDatabase.dsnSecretName) -}}
+{{- fail "set externalDatabase.dsnSecretName when postgres.enabled is false" -}}
+{{- end -}}
+{{- if and (eq $authType "oidc") (not .Values.nebariapp.enabled) (or (not .Values.auth.oidc.issuerURL) (not .Values.auth.oidc.clientID)) -}}
+{{- fail "auth.oidc.issuerURL and auth.oidc.clientID are required when nebariapp.enabled is false (or set auth.type to \"dummy\" for local development)" -}}
+{{- end -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -16,26 +26,18 @@ spec:
       {{- include "nebari-nebi-pack.selectorLabels" . | nindent 6 }}
   template:
     metadata:
-      {{- if include "nebari-nebi-pack.brandingEnabled" . }}
-      annotations:
-        # Roll the pod when the branding ConfigMap changes. The volume below is
-        # mounted as a directory (not subPath) so kubelet would eventually
-        # refresh the file in place, but the checksum makes the change take
-        # effect immediately and makes it visible as a rollout instead of an
-        # apparently no-op sync.
-        checksum/config: {{ include (print $.Template.BasePath "/branding-configmap.yaml") . | sha256sum }}
-      {{- end }}
       labels:
         {{- include "nebari-nebi-pack.selectorLabels" . | nindent 8 }}
     spec:
       {{- if .Values.serviceAccount.create }}
       serviceAccountName: {{ include "nebari-nebi-pack.serviceAccountName" . }}
       {{- end }}
+      # nebi-server lets running requests finish for 30 seconds after SIGTERM.
+      terminationGracePeriodSeconds: 45
       containers:
         - name: nebi
           image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
           imagePullPolicy: {{ .Values.image.pullPolicy }}
-          args: ["serve", "--mode=both"]
           ports:
             - name: http
               containerPort: {{ .Values.server.port }}
@@ -44,34 +46,28 @@ spec:
             # Server
             - name: NEBI_SERVER_PORT
               value: {{ .Values.server.port | quote }}
-            - name: NEBI_SERVER_MODE
-              value: {{ .Values.server.mode | quote }}
+            {{- with .Values.server.basePath }}
+            - name: NEBI_SERVER_BASE_PATH
+              value: {{ . | quote }}
+            {{- end }}
             # Auth
             - name: NEBI_AUTH_TYPE
-              value: "basic"
-            - name: NEBI_AUTH_JWT_SECRET
-              valueFrom:
-                secretKeyRef:
-                  name: {{ include "nebari-nebi-pack.fullname" . }}
-                  key: jwt-secret
-            - name: NEBI_AUTH_PROXY_ADMIN_GROUPS
-              value: {{ .Values.auth.proxyAdminGroups | quote }}
-            {{- if and .Values.auth.oidc.enabled .Values.nebariapp.enabled }}
+              value: {{ $authType | quote }}
+            - name: NEBI_AUTH_OIDC_ADMIN_GROUPS
+              value: {{ .Values.auth.adminGroups | quote }}
+            {{- if eq $authType "oidc" }}
             - name: NEBI_AUTH_OIDC_ISSUER_URL
               value: {{ include "nebari-nebi-pack.oidcIssuerURL" . | quote }}
-            {{- with include "nebari-nebi-pack.oidcDiscoveryURL" . }}
+            {{- if or .Values.auth.oidc.discoveryURL .Values.nebariapp.enabled }}
             - name: NEBI_AUTH_OIDC_DISCOVERY_URL
-              value: {{ . | quote }}
+              value: {{ include "nebari-nebi-pack.oidcDiscoveryURL" . | quote }}
             {{- end }}
             - name: NEBI_AUTH_OIDC_CLIENT_ID
               value: {{ include "nebari-nebi-pack.oidcClientID" . | quote }}
-            - name: NEBI_AUTH_OIDC_CLIENT_SECRET
-              valueFrom:
-                secretKeyRef:
-                  name: {{ include "nebari-nebi-pack.oidcClientSecretName" . }}
-                  key: client-secret
-            - name: NEBI_AUTH_OIDC_REDIRECT_URL
-              value: {{ printf "https://%s/api/v1/auth/oidc/callback" .Values.nebariapp.hostname | quote }}
+            {{- with .Values.auth.oidc.scopes }}
+            - name: NEBI_AUTH_OIDC_SCOPES
+              value: {{ . | quote }}
+            {{- end }}
             {{- end }}
             # Database
             - name: NEBI_DATABASE_DRIVER
@@ -84,61 +80,41 @@ spec:
                   key: postgres-password
             - name: NEBI_DATABASE_DSN
               value: {{ include "nebari-nebi-pack.postgresDSN" . | quote }}
+            {{- else }}
+            - name: NEBI_DATABASE_DSN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.externalDatabase.dsnSecretName }}
+                  key: {{ .Values.externalDatabase.dsnSecretKey | default "dsn" }}
             {{- end }}
-            # Queue
-            - name: NEBI_QUEUE_TYPE
-              value: {{ .Values.queue.type | quote }}
             # Logging
             - name: NEBI_LOG_FORMAT
               value: {{ .Values.log.format | quote }}
             - name: NEBI_LOG_LEVEL
               value: {{ .Values.log.level | quote }}
-            # Storage
-            - name: NEBI_STORAGE_WORKSPACES_DIR
-              value: {{ .Values.persistence.mountPath | quote }}
             {{- with .Values.orgCABundle.configMapName }}
-            # TLS trust — points OpenSSL and Rust's rustls-native-certs at
-            # the org CA bundle mounted below.
+            # TLS trust: points Go's certificate pool at the org CA bundle
+            # mounted below.
             - name: SSL_CERT_FILE
               value: /etc/ssl/certs/org-ca.crt
             {{- end }}
-            {{- if include "nebari-nebi-pack.brandingEnabled" . }}
-            # Branding — nebi serves this file at /public/config.json instead of
-            # the copy embedded in the image.
-            - name: NEBI_BRANDING_CONFIG_PATH
-              value: {{ printf "%s/config.json" (include "nebari-nebi-pack.brandingMountPath" .) | quote }}
-            {{- end }}
-          {{- if or .Values.persistence.enabled .Values.orgCABundle.configMapName (include "nebari-nebi-pack.brandingEnabled" .) }}
+          {{- with .Values.orgCABundle.configMapName }}
           volumeMounts:
-            {{- if .Values.persistence.enabled }}
-            - name: environments
-              mountPath: {{ .Values.persistence.mountPath }}
-            {{- end }}
-            {{- with .Values.orgCABundle.configMapName }}
             - name: org-ca-bundle
               mountPath: /etc/ssl/certs/org-ca.crt
               subPath: org-ca.crt
               readOnly: true
-            {{- end }}
-            {{- if include "nebari-nebi-pack.brandingEnabled" . }}
-            # Mounted as a directory on purpose: a subPath mount is a one-time
-            # copy that kubelet never refreshes, so a branding edit would only
-            # land on the next pod restart.
-            - name: branding-config
-              mountPath: {{ include "nebari-nebi-pack.brandingMountPath" . | quote }}
-              readOnly: true
-            {{- end }}
           {{- end }}
           livenessProbe:
             httpGet:
-              path: /api/v1/health
+              path: {{ include "nebari-nebi-pack.healthPath" . }}
               port: http
             initialDelaySeconds: 15
             periodSeconds: 30
             timeoutSeconds: 5
           readinessProbe:
             httpGet:
-              path: /api/v1/health
+              path: {{ include "nebari-nebi-pack.healthPath" . }}
               port: http
             initialDelaySeconds: 5
             periodSeconds: 10
@@ -147,24 +123,12 @@ spec:
           resources:
             {{- toYaml . | nindent 12 }}
           {{- end }}
-      {{- if or .Values.persistence.enabled .Values.orgCABundle.configMapName (include "nebari-nebi-pack.brandingEnabled" .) }}
+      {{- with .Values.orgCABundle.configMapName }}
       volumes:
-        {{- if .Values.persistence.enabled }}
-        - name: environments
-          persistentVolumeClaim:
-            claimName: {{ include "nebari-nebi-pack.fullname" . }}-environments
-        {{- end }}
-        {{- with .Values.orgCABundle.configMapName }}
         - name: org-ca-bundle
           configMap:
             name: {{ . }}
             items:
               - key: {{ $.Values.orgCABundle.key | default "ca-bundle.crt" }}
                 path: org-ca.crt
-        {{- end }}
-        {{- if include "nebari-nebi-pack.brandingEnabled" . }}
-        - name: branding-config
-          configMap:
-            name: {{ include "nebari-nebi-pack.fullname" . }}-branding
-        {{- end }}
       {{- end }}

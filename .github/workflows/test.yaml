@@ -37,8 +37,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       # Full Nebari platform (NIC + ArgoCD + Keycloak + operator + gateway) so
-      # the chart is exercised the way it actually runs: the operator provisions
-      # the OIDC client and the gateway enforces auth.
+      # the chart is exercised the way it actually runs: the operator routes
+      # the hostname, and the chart registers nebi's client in Keycloak.
       - uses: nebari-dev/deploy-nebari-action@0156325a933300fe42afd63371b30a28ff6678cd # v0.4.0
         id: nebari
         with:
@@ -52,22 +52,29 @@ jobs:
           application-manifest: .github/ci/nebi-pack-application.yaml
           target-revision: ${{ github.sha }}
 
-      - name: Verify operator-wired OIDC
+      - name: Verify the Keycloak client was registered
         run: |
-          # nebi keeps basic auth and gets the OIDC verifier wired in via the
-          # operator-provisioned client (issuer derived from the hostname).
-          env=$(kubectl get deploy -n nebi -l app.kubernetes.io/name=nebari-nebi-pack \
-            -o jsonpath='{.items[0].spec.template.spec.containers[0].env[*].name}')
-          echo "$env" | grep -q NEBI_AUTH_OIDC_ISSUER_URL \
-            || { echo "OIDC env not wired"; exit 1; }
+          kubectl -n keycloak wait --for=condition=complete --timeout=300s \
+            job/nebi-nebi-pack-nebari-nebi-pack-client-bootstrap \
+            || { kubectl -n keycloak logs job/nebi-nebi-pack-nebari-nebi-pack-client-bootstrap; exit 1; }
+          kubectl -n keycloak logs job/nebi-nebi-pack-nebari-nebi-pack-client-bootstrap
 
-      - name: Verify the gateway redirects nebi to Keycloak
+      - name: Verify nebi serves its UI and API without a gateway login
         env:
           DOMAIN: ${{ steps.nebari.outputs.domain }}
           GATEWAY: ${{ steps.nebari.outputs.gateway-address }}
         run: |
-          loc=$(curl -sk -o /dev/null -w '%{redirect_url}' \
-            --resolve "nebi.${DOMAIN}:443:${GATEWAY}" "https://nebi.${DOMAIN}/")
-          echo "redirect: $loc"
-          echo "$loc" | grep -q "keycloak.${DOMAIN}/realms/nebari/protocol/openid-connect/auth" \
-            || { echo "nebi did not redirect to Keycloak"; exit 1; }
+          resolve="nebi.${DOMAIN}:443:${GATEWAY}"
+          # The UI is served by nebi itself: no redirect to Keycloak.
+          code=$(curl -sk -o /dev/null -w '%{http_code}' --resolve "$resolve" "https://nebi.${DOMAIN}/")
+          [ "$code" = 200 ] || { echo "GET / returned $code"; exit 1; }
+          # The sign-in settings clients read name the registered client.
+          config=$(curl -sk --resolve "$resolve" "https://nebi.${DOMAIN}/api/v1/auth/config")
+          echo "$config"
+          echo "$config" | grep -q '"client_id":"nebi-nebi-pack-nebari-nebi-pack-public"' \
+            || { echo "unexpected client_id"; exit 1; }
+          echo "$config" | grep -q "keycloak.${DOMAIN}/realms/nebari" \
+            || { echo "unexpected issuer"; exit 1; }
+          # The API refuses a request without a token itself.
+          code=$(curl -sk -o /dev/null -w '%{http_code}' --resolve "$resolve" "https://nebi.${DOMAIN}/api/v1/projects")
+          [ "$code" = 401 ] || { echo "GET /api/v1/projects without a token returned $code"; exit 1; }

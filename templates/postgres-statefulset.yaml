@@ -81,7 +81,12 @@ spec:
             {{- toYaml . | nindent 12 }}
           {{- end }}
   volumeClaimTemplates:
-    - metadata:
+    # apiVersion and kind are what the API server fills in. Without them
+    # Argo CD sees a difference that no sync removes, and with selfHeal it
+    # syncs the application again and again.
+    - apiVersion: v1
+      kind: PersistentVolumeClaim
+      metadata:
         name: postgres-data
       spec:
         accessModes:

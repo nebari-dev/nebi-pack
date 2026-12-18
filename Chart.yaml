@@ -1,9 +1,11 @@
 apiVersion: v2
 name: nebari-nebi-pack
-description: A Helm chart for deploying Nebi (environment management platform) on Nebari
+description: A Helm chart for deploying the Nebi team server (environment management platform) on Nebari
 type: application
-version: 0.1.5
-appVersion: "0.16"
+version: 0.2.0
+# The reworked server is unreleased: the image is a build of the ux-rework-dev
+# branch of nebari-dev/nebi.
+appVersion: "ux-rework-dev"
 dependencies:
   - name: nebari-app
     repository: oci://quay.io/nebari/charts

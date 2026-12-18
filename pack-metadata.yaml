@@ -67,14 +67,18 @@ product_owner: null
 # How the pack integrates with the NebariApp CRD.
 # Allowed: full | partial | none | na    Default: na
 # Use "na" for packs that are not user-facing applications.
-# "full": the chart emits a NebariApp covering routing (including publicRoutes
-# for the bearer-token API), Keycloak auth with client provisioning and token
-# exchange, and a landing-page tile.
-nebariapp_integration: full
+# "partial": the chart emits a NebariApp covering routing, TLS and a
+# landing-page tile, with auth.enabled: false. The operator provisions no
+# Keycloak client and the gateway enforces no login: the Nebi server verifies
+# access tokens itself, and the chart registers Nebi's public client in
+# Keycloak with its own post-install/post-upgrade Job.
+nebariapp_integration: partial
 
 # Whether the pack installs without the Nebari operator.
 # Supported via nebariapp.enabled=false, which drops the NebariApp and the
-# OIDC env vars; routing and auth then become the deployer's responsibility.
+# Keycloak client bootstrap Job. auth.oidc.issuerURL and auth.oidc.clientID
+# must then be set; routing and creating the client in the identity provider
+# become the deployer's responsibility.
 scope:
   standalone-supported: true    # yes | no    Default: no
 

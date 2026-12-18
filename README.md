@@ -1,6 +1,21 @@
 # nebari-nebi-pack
 Nebi deployment pack for Nebari
 
+The chart deploys the [Nebi](https://github.com/nebari-dev/nebi) team server (`nebi-server`) and,
+by default, an embedded PostgreSQL for it. The server keeps Nebi projects and their versions in
+that database; it runs no environment builds and has no volume of its own. It is an OIDC resource
+server: its web UI, the `nebi` CLI and the desktop app get access tokens from Keycloak and send
+them to the API, and the server verifies them itself.
+
+On Nebari the chart renders a `NebariApp` for routing, TLS and the landing-page tile, with the
+operator's authentication turned off, and registers Nebi's public OIDC client in Keycloak with a
+Job that runs after each install and upgrade.
+
+> **Unreleased server:** the image pinned in `values.yaml` is a build of the `ux-rework-dev`
+> branch of [nebari-dev/nebi](https://github.com/nebari-dev/nebi). A Nebi client or server from
+> before the rework does not interoperate with one after it, and the server needs a new, empty
+> database.
+
 ## Install from Helm Repository
 
 The chart is published to the central Nebari Helm repository:
@@ -8,13 +23,19 @@ The chart is published to the central Nebari Helm repository:
 ```bash
 helm repo add nebari https://raw.githubusercontent.com/nebari-dev/helm-repository/gh-pages/
 helm repo update
-helm install nebi nebari/nebari-nebi-pack
+helm install nebi nebari/nebari-nebi-pack \
+  --namespace nebi --create-namespace \
+  --set nebariapp.hostname=nebi.example.com
 ```
+
+`nebariapp.hostname` is the only required value on a stock Nebari cluster.
 
 It is also available as an OCI artifact on quay.io (no `helm repo add` needed):
 
 ```bash
-helm install nebi oci://quay.io/nebari/charts/nebari-nebi-pack --version <version>
+helm install nebi oci://quay.io/nebari/charts/nebari-nebi-pack --version <version> \
+  --namespace nebi --create-namespace \
+  --set nebariapp.hostname=nebi.example.com
 ```
 
 > **Cutover note:** releases from `0.1.0-alpha.7` onward publish to the central
@@ -50,8 +71,9 @@ cd docs && nix-shell --run "npm install @nebari/starlight@latest"
 
 ## Development
 
-Chart render tests live in `tests/` and run `helm template` against the chart,
-asserting on the rendered manifests. They need `helm` and [uv]; no cluster:
+Chart tests live in `tests/`. They run `helm template` against the chart and
+assert on the rendered manifests, and unit-test `files/keycloak_client_bootstrap.py`,
+the script that registers Nebi's client in Keycloak. They need `helm` and [uv]; no cluster:
 
 ```bash
 make test

@@ -22,7 +22,12 @@ jobs:
         run: helm lint .
 
       - name: Helm template (without NebariApp)
-        run: helm template test . --set nebariapp.enabled=false
+        # Without Nebari nothing derives the issuer or registers the client,
+        # so both are required.
+        run: >-
+          helm template test . --set nebariapp.enabled=false
+          --set auth.oidc.issuerURL=https://idp.example.com/realms/nebari
+          --set auth.oidc.clientID=nebi
 
       - name: Helm template (with NebariApp)
         run: helm template test . --set nebariapp.hostname=nebi.example.com
