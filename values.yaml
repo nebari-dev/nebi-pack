@@ -52,9 +52,11 @@ nebariapp:
 # =============================================================================
 image:
   repository: quay.io/nebari/nebi
-  # A build of the ux-rework-dev branch of nebari-dev/nebi (commit 59c0d30b,
-  # published from its last pull request). Nothing is released from that
-  # branch yet, so the tag is a commit build.
+  # A build of the ux-rework-dev branch of nebari-dev/nebi: the tag is the
+  # head commit of the last pull request merged into it, whose tree is the
+  # branch's at commit 59c0d30b. Nothing is released from that branch yet,
+  # and images are only published for pull requests, so the tag is that
+  # commit build.
   tag: sha-3d72512
   pullPolicy: IfNotPresent
 
@@ -83,9 +85,10 @@ auth:
     # Optional: separate discovery URL for split-horizon deployments where the
     # public issuerURL is not reachable from in-cluster pods. Nebi fetches
     # .well-known/openid-configuration from this URL while still validating the
-    # token "iss" against issuerURL. When empty, derived from
-    # keycloak.serviceHost and keycloak.realm to reach the in-cluster Keycloak
-    # Service:
+    # token "iss" against issuerURL. When empty, it is the issuer's own URL
+    # when keycloak.hostname is set (https://<keycloak.hostname>/realms/<realm>),
+    # and else derived from keycloak.serviceHost and keycloak.realm to reach
+    # the in-cluster Keycloak Service:
     #   http://<keycloak.serviceHost>/realms/<realm>
     # e.g.: http://keycloak-keycloakx-http.keycloak.svc.cluster.local:8080/realms/nebari
     discoveryURL: ""
